@@ -646,8 +646,7 @@ async def extract_processed_info_with_cookie_fallback(url, timeout=60.0, extra_o
         )
 
 ffmpeg_options = {
-    "before_options": f"-thread_queue_size {BUFFER_SIZE} "
-                      f"-reconnect 1 -reconnect_streamed 1 "
+    "before_options": f"-reconnect 1 -reconnect_streamed 1 "
                       f"-reconnect_delay_max 5 "
                       f"-reconnect_on_network_error 1 "
                       f"-reconnect_at_eof 1 "
@@ -657,8 +656,7 @@ ffmpeg_options = {
 }
 
 ffmpeg_fallback_options = {
-    "before_options": f"-thread_queue_size {BUFFER_SIZE} "
-                      f"-reconnect 1 -reconnect_streamed 1 "
+    "before_options": f"-reconnect 1 -reconnect_streamed 1 "
                       f"-reconnect_delay_max 5 "
                       f"-reconnect_on_network_error 1 "
                       f"-reconnect_at_eof 1 "
