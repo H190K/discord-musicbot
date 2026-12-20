@@ -795,12 +795,16 @@ async def forget_stream_info(url):
         _cache.pop(get_cache_key(url, "audio"), None)
 
 async def _extract_stream_info(url):
-    stream_opts = {"extract_flat": False, "ignoreerrors": True}
+    # Share one deadline across manifest and authentication fallbacks. A timed-out
+    # executor job can still be running, so don't launch another copy here.
+    stream_opts = {"extract_flat": False, "ignoreerrors": True,
+                   "socket_timeout": 6, "extractor_retries": 1}
     try:
-        data = await extract_info_with_cookie_fallback(url, timeout=60.0, extra_options=stream_opts)
-    except ExtractionTimeout as e:
-        logger.info(f"⏳ {e} — retrying once")
-        data = await extract_info_with_cookie_fallback(url, timeout=60.0, extra_options=stream_opts)
+        data = await asyncio.wait_for(
+            extract_info_with_cookie_fallback(url, extra_options=stream_opts), timeout=15.0
+        )
+    except asyncio.TimeoutError as exc:
+        raise ExtractionTimeout("Stream extraction exceeded 15s") from exc
     if not data:
         raise ValueError("Could not extract audio")
     entry = get_primary_entry(data)
@@ -987,20 +991,22 @@ class YTDLSource(discord.PCMVolumeTransformer):
 
         base_opts = ffmpeg_options.copy()
         last_error = None
-        probed = set()
+        if extractor_name == "youtube":
+            # Probe each direct link once, concurrently, but retain quality order.
+            direct = {c["audio_url"]: c["http_headers"] for c in candidate_urls
+                      if "m3u8" not in (c.get("protocol") or "") and ".m3u8" not in c["audio_url"]}
+            results = await asyncio.gather(*(stream_link_works(u, h) for u, h in direct.items()))
+            refused = {u for u, ok in zip(direct, results) if not ok}
+            candidate_urls = [c for c in candidate_urls if c["audio_url"] not in refused]
+            if not candidate_urls:
+                await forget_stream_info(url)
+                raise ValueError("YouTube refused all audio links")
 
-        for i, candidate in enumerate(candidate_urls):
+        for candidate in candidate_urls:
             audio_url = candidate["audio_url"]
             http_headers = candidate["http_headers"] or {}
             opts = base_opts.copy()
             is_hls = "m3u8" in (candidate.get("protocol") or "") or ".m3u8" in (audio_url or "")
-            if extractor_name == "youtube" and not is_hls and i < len(candidate_urls) - 1:
-                if audio_url in probed:
-                    continue
-                probed.add(audio_url)
-                if not await stream_link_works(audio_url, http_headers):
-                    logger.info(f"⏭️ youtube {candidate.get('format_id')} link refused (403), trying next format")
-                    continue
             if is_hls:
                 # Every HLS segment ends in EOF; with -reconnect_at_eof ffmpeg
                 # reconnects forever and never outputs audio (silent SoundCloud).
