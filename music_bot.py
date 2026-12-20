@@ -23,6 +23,8 @@ import aiohttp
 import time
 import re
 import json
+import tempfile
+from discord.ext.commands.view import StringView
 import urllib.parse
 from collections import deque
 import gc
@@ -1074,6 +1076,8 @@ class GuildMusicState:
         "current",
         "is_playing",
         "loop_mode",
+        "playlist_loop",
+        "_played",
         "loop_count",
         "loop_remaining",
         "loop_announced",
@@ -1090,6 +1094,8 @@ class GuildMusicState:
         self.queue = deque()
         self.current = None
         self.is_playing = False
+        self._played = deque()
+        self.playlist_loop = False
         self.loop_mode = False
         self.loop_count = None
         self.loop_remaining = 0
@@ -1113,7 +1119,34 @@ class GuildMusicState:
             self.playlist_groups[playlist_id].append(song)
 
     def next_song(self):
+        if not self.queue:
+            if self.playlist_loop:
+                self.queue.extend(self._played)
+            self._played.clear()
+            if not self.queue:
+                self.reset_loop()
         return self.queue.popleft() if self.queue else None
+
+    def toggle_playlist_loop(self):
+        enabled = not self.playlist_loop
+        self.reset_loop()
+        self.playlist_loop = enabled
+        return enabled
+
+    def prepare_skip(self, amount=1):
+        """Skip for this pass only. Call immediately before vc.stop()."""
+        if self.loop_mode:
+            self.disable_loop()
+        if self.current and not self.current.get("_skipped"):
+            replay = self.current.copy()
+            replay.pop("_stream_retry", None)
+            self._played.append(replay)
+            self.current["_skipped"] = True
+        for _ in range(min(amount - 1, len(self.queue))):
+            song = self.queue.popleft()
+            self._played.append(song)
+        upcoming = self.queue or (self._played if self.playlist_loop else None)
+        return upcoming[0] if upcoming else None
 
     def clear(self):
         self.queue.clear()
@@ -1123,16 +1156,19 @@ class GuildMusicState:
         self.is_fetching_playlist = False
         self.idle_since = None
         self.playlist_groups.clear()
+        self._played.clear()
         self.current_playlist_id = 0
         self.reset_loop()
 
     def reset_loop(self):
+        self.playlist_loop = False
         self.loop_mode = False
         self.loop_count = None
         self.loop_remaining = 0
         self.loop_announced = False
 
     def enable_loop(self, count=None):
+        self.reset_loop()
         self.loop_mode = True
         self.loop_count = count
         self.loop_remaining = count if count else 0
@@ -1204,8 +1240,9 @@ def schedule_prefetch(guild_id, current_duration=None):
             await asyncio.sleep(1.5)  # let the current stream get going first
             for attempt in range(2):
                 state = music_states.get(guild_id)
-                if state and state.queue and not state.should_loop():
-                    url = state.queue[0].get("url")
+                if state and not state.should_loop():
+                    upcoming = state.queue or (state._played if state.playlist_loop else None)
+                    url = upcoming[0].get("url") if upcoming else None
                     if url:
                         try:
                             await resolve_stream_info(url)
@@ -1257,33 +1294,39 @@ class MusicControlView(View):
         self.pause_resume_button.label = "Resume" if is_paused else "Pause"
         self.pause_resume_button.style = discord.ButtonStyle.green if is_paused else discord.ButtonStyle.secondary
         self.pause_resume_button.emoji = "▶️" if is_paused else "⏸️"
+        self.pause_resume_button.disabled = not (is_playing or is_paused)
 
         # Skip button
         self.skip_button.disabled = not (is_playing or is_paused)
 
         # Stop button
-        self.stop_button.disabled = not (is_playing or is_paused)
+        self.stop_button.disabled = not (is_playing or is_paused or has_queue or state.current)
 
         # Queue button
         self.queue_button.disabled = not has_queue and not state.current
+        self.queue_button.label = f"Queue ({len(state.queue)})"
 
         # Volume button
         self.volume_button.disabled = not (is_playing or is_paused)
 
         # Clear button
-        self.clear_button.disabled = not has_queue
+        self.clear_button.disabled = not (has_queue or state.loop_mode or state.playlist_loop)
 
         # Loop button
-        if state.loop_mode:
-            self.loop_button.style = discord.ButtonStyle.success
-            loop_status = state.get_loop_status()
-            self.loop_button.label = f"Loop {loop_status}" if loop_status != "∞" else "Loop ∞"
-        else:
-            self.loop_button.style = discord.ButtonStyle.secondary
-            self.loop_button.label = "Loop"
+        self.loop_button.disabled = not (state.current and (is_playing or is_paused))
+        self.loop_button.style = discord.ButtonStyle.success if state.loop_mode else discord.ButtonStyle.secondary
+        self.loop_button.label = f"Track {state.get_loop_status()}" if state.loop_mode else "Loop track"
+        self.playlist_loop_button.disabled = not (state.current or has_queue or state.playlist_loop)
+        self.playlist_loop_button.style = discord.ButtonStyle.success if state.playlist_loop else discord.ButtonStyle.secondary
+        self.playlist_loop_button.label = "Loop playlist · On" if state.playlist_loop else "Loop playlist"
 
         # Reset button
         self.reset_player_button.disabled = not (state.current or is_playing or is_paused)
+
+    async def _refresh(self, interaction):
+        embed = await build_now_playing_embed(self.guild_id)
+        self.update_buttons()
+        await interaction.response.edit_message(view=self, **({"embed": embed} if embed else {}))
 
     @discord.ui.button(label="Pause", style=discord.ButtonStyle.secondary, emoji="⏸️", row=0)
     async def pause_resume_button(self, interaction: discord.Interaction, button: Button):
@@ -1313,8 +1356,7 @@ class MusicControlView(View):
             await interaction.response.send_message("❌ Nothing playing", ephemeral=True)
             return
 
-        self.update_buttons()
-        await interaction.response.edit_message(view=self)
+        await self._refresh(interaction)
 
     @discord.ui.button(label="Skip", style=discord.ButtonStyle.secondary, emoji="⏭️", row=0)
     async def skip_button(self, interaction: discord.Interaction, button: Button):
@@ -1334,14 +1376,11 @@ class MusicControlView(View):
             await interaction.response.send_message("❌ Nothing playing", ephemeral=True)
             return
 
-        if state.loop_mode:
-            state.disable_loop()
-
+        state.prepare_skip()
         vc.stop()
         _log_action("SKIPPED 1 SONG", "⏭️")
 
-        self.update_buttons()
-        await interaction.response.edit_message(view=self)
+        await interaction.response.defer()
 
     async def update_embed(self, title, extractor, duration=None, thumbnail=None, url=None):
         """Update the embed with new song info."""
@@ -1349,51 +1388,8 @@ class MusicControlView(View):
         if not self.message:
             return
 
-        emoji = get_platform_emoji(extractor)
-        vol = f" {get_volume_emoji(state.volume)}" if state.volume != 1.0 else ""
-        loop_info = ""
-
-        if state.loop_mode:
-            loop_status = state.get_loop_status()
-            loop_info = f" 🔁 {loop_status}"
-
-        # Create new embed
-        embed = discord.Embed(
-            title=f"{emoji} Now Playing",
-            description=f"**{title}**{vol}",
-            color=0x5865F2,
-            url=url  # Click title to open song
-        )
-
-        # Add thumbnail if available
-        if thumbnail:
-            embed.set_thumbnail(url=thumbnail)
-
-        # Add song link
-        if url:
-            embed.add_field(name="🔗 Link", value=f"[Click here]({url})", inline=True)
-
-        # Add queue info (just count, clean format)
-        queue_len = len(state.queue)
-        if queue_len > 0:
-            embed.add_field(
-                name="📜 Queue",
-                value=f"{queue_len} song{'s' if queue_len != 1 else ''} queued",
-                inline=False
-            )
-        else:
-            embed.add_field(
-                name="📜 Queue",
-                value="0 songs queued",
-                inline=False
-            )
-
-        # Add loop info if active
-        if state.loop_mode:
-            embed.add_field(name="🔁 Loop", value=state.get_loop_status(), inline=True)
-
-        # Add volume info
-        embed.add_field(name="🔊 Volume", value=f"{state.get_volume_percent()}%", inline=True)
+        self.update_buttons()
+        embed = _player_embed(state, get_guild_voice_client(self.guild_id), title, extractor, duration, thumbnail, url)
 
         try:
             await self.message.edit(embed=embed, view=self)
@@ -1418,10 +1414,10 @@ class MusicControlView(View):
         state.was_stopped = True
         state.clear()
 
-        if vc.is_playing():
+        if vc.is_playing() or vc.is_paused():
             vc.stop()
 
-        await interaction.response.edit_message(content="⏹️ Stopped", embed=None, view=None)
+        await interaction.response.edit_message(content="⏹️ Playback stopped · Queue cleared", embed=None, view=None)
         _log_action("STOPPED & CLEARED QUEUE", "⏹️")
 
     @discord.ui.button(label="Queue", style=discord.ButtonStyle.blurple, emoji="📜", row=0)
@@ -1436,29 +1432,25 @@ class MusicControlView(View):
         embed = discord.Embed(
             title="🎵 Queue",
             description=f"**{total} track{'s' if total != 1 else ''} total**",
-            color=0x7289DA,
+            color=0x5865F2,
         )
 
         if state.current:
-            loop_info = f" 🔁 {state.get_loop_status()}" if state.loop_mode else ""
+            vc = get_guild_voice_client(self.guild_id)
             embed.add_field(
-                name="🎶 Now Playing",
-                value=f"**{state.current['title'][:60]}**{loop_info}",
+                name="⏸️ Paused" if vc and vc.is_paused() else "🎶 Now Playing",
+                value=_player_title(state.current.get('title'), 160),
                 inline=False,
             )
 
         if state.queue:
             songs = list(state.queue)[:10]
-            text = "\n".join([f"`{i+1:>2}.` {s['title'][:50]}" for i, s in enumerate(songs)])
+            text = "\n".join(f"`{i:02}` {_player_title(s.get('title'), 72)}" for i, s in enumerate(songs, 1))
             if len(state.queue) > 10:
                 text += f"\n`   ` *…and {len(state.queue) - 10} more*"
             embed.add_field(name=f"📜 Up Next ({len(state.queue)})", value=text, inline=False)
 
-        footer_parts = []
-        if state.loop_mode:
-            footer_parts.append(f"🔁 Loop: {state.get_loop_status()}")
-        footer_parts.append(f"🔊 {state.get_volume_percent()}%")
-        embed.set_footer(text=" • ".join(footer_parts))
+        embed.set_footer(text=f"🔁 Loop: {_loop_label(state)}  •  🔊 {state.get_volume_percent()}%")
         embed.timestamp = discord.utils.utcnow()
 
         await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -1478,7 +1470,7 @@ class MusicControlView(View):
     async def clear_button(self, interaction: discord.Interaction, button: Button):
         state = get_state(self.guild_id)
 
-        if not state.queue and not state.loop_mode:
+        if not state.queue and not state.loop_mode and not state.playlist_loop:
             await interaction.response.send_message("❌ Queue already empty", ephemeral=True)
             return
 
@@ -1486,27 +1478,25 @@ class MusicControlView(View):
         count = len(state.queue)
         state.queue.clear()
 
-        loop_stopped = False
-        if state.loop_mode:
-            state.disable_loop()
-            loop_stopped = True
-
-        parts = []
-        if count > 0:
-            parts.append(f"🗑️ Cleared **{count}** song{'s' if count != 1 else ''}")
-        if loop_stopped:
-            parts.append("🔁 Loop stopped")
+        state._played.clear()
+        loop_stopped = state.loop_mode or state.playlist_loop
+        state.disable_loop()
 
         _log_action(f"CLEARED {count} SONGS" + (" & LOOP" if loop_stopped else ""), "🗑️")
 
-        self.update_buttons()
-        embed = await build_now_playing_embed(self.guild_id)
-        if embed:
-            await interaction.response.edit_message(embed=embed, view=self)
-        else:
-            await interaction.response.edit_message(view=self)
+        await self._refresh(interaction)
 
-    @discord.ui.button(label="Loop", style=discord.ButtonStyle.secondary, emoji="🔁", row=1)
+    @discord.ui.button(label="Loop playlist", style=discord.ButtonStyle.secondary, emoji="🔁", row=1)
+    async def playlist_loop_button(self, interaction: discord.Interaction, button: Button):
+        state = get_state(self.guild_id)
+        if not (state.current or state.queue or state.playlist_loop):
+            await interaction.response.send_message("📭 Queue is empty", ephemeral=True)
+            return
+        enabled = state.toggle_playlist_loop()
+        _log_action(f"PLAYLIST LOOP {'ENABLED' if enabled else 'DISABLED'}", "🔁")
+        await self._refresh(interaction)
+
+    @discord.ui.button(label="Loop track", style=discord.ButtonStyle.secondary, emoji="🔂", row=1)
     async def loop_button(self, interaction: discord.Interaction, button: Button):
         state = get_state(self.guild_id)
         vc = None
@@ -1527,20 +1517,15 @@ class MusicControlView(View):
         if state.loop_mode:
             # Disable loop
             state.disable_loop()
-            button.style = discord.ButtonStyle.secondary
-            button.label = "Loop"
             _log_action("LOOP DISABLED", "🔁")
         else:
             # Enable loop (infinite)
             state.enable_loop(None)
-            button.style = discord.ButtonStyle.success
-            button.label = "Loop ∞"
             _log_action("LOOP ENABLED: ∞", "🔁")
 
-        self.update_buttons()
-        await interaction.response.edit_message(view=self)
+        await self._refresh(interaction)
 
-    @discord.ui.button(label="Reset Player", style=discord.ButtonStyle.secondary, emoji="♻️", row=1)
+    @discord.ui.button(label="Reset Player", style=discord.ButtonStyle.secondary, emoji="♻️", row=2)
     async def reset_player_button(self, interaction: discord.Interaction, button: Button):
         await interaction.response.defer(ephemeral=True)
         ok, message = await reset_player_panel_message(interaction.channel, self.guild_id)
@@ -1610,7 +1595,8 @@ def is_music_panel_message(message):
     if not message or not bot.user or message.author.id != bot.user.id or not message.embeds:
         return False
     title = message.embeds[0].title or ""
-    return title.endswith("Now Playing") or title.endswith("Queued")
+    status = message.embeds[0].author.name or ""
+    return title.endswith(("Now Playing", "Queued")) or status.endswith(("Now Playing", "Paused"))
 
 async def cleanup_channel_player_messages(channel, keep_message=None, limit=50):
     if not channel or not hasattr(channel, "history"):
@@ -1677,6 +1663,47 @@ async def clear_idle_guild(guild_id):
 
     logger.info(f"🛌 Idle cleanup completed for guild {guild_id}")
 
+def _player_title(title, limit):
+    text = ' '.join(str(title or '').split()) or 'Unknown track'
+    text = discord.utils.escape_markdown(rtl_format(text))
+    return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
+def _loop_label(state):
+    if state.playlist_loop:
+        return 'Playlist'
+    return f'Track · {state.get_loop_status()}' if state.loop_mode else 'Off'
+
+
+def _player_embed(state, vc, title, extractor, duration, thumbnail, url):
+    paused = vc and vc.is_paused()
+    embed = discord.Embed(
+        title=_player_title(title, 250),
+        url=url if url and url.startswith(('https://', 'http://')) else None,
+        color=0xF0B232 if paused else 0x5865F2,
+    )
+    status = '⏸️ Paused' if paused else f'{get_platform_emoji(extractor)} Now Playing'
+    embed.set_author(name=status)
+    if thumbnail:
+        embed.set_thumbnail(url=thumbnail)
+    if duration:
+        hours, rest = divmod(int(duration), 3600)
+        minutes, seconds = divmod(rest, 60)
+        clock = f'{hours}:{minutes:02d}' if hours else str(minutes)
+        embed.add_field(name='⏱️ Duration', value=f'{clock}:{seconds:02d}')
+    embed.add_field(name='🔊 Volume', value=f'{state.get_volume_percent()}%')
+    embed.add_field(name='🔁 Loop', value=_loop_label(state))
+    if state.queue:
+        embed.add_field(name=f'📜 Up next · {len(state.queue)} queued',
+                        value=_player_title(state.queue[0].get('title'), 140), inline=False)
+    elif state.playlist_loop and state._played:
+        embed.add_field(name='🔁 Back to the beginning',
+                        value=_player_title(state._played[0].get('title'), 140), inline=False)
+    else:
+        embed.set_footer(text='Current track repeats' if state.playlist_loop or state.loop_mode else 'Queue empty')
+    return embed
+
+
 async def build_now_playing_embed(guild_id):
     state = get_state(guild_id)
     if not state.current:
@@ -1705,57 +1732,7 @@ async def build_now_playing_embed(guild_id):
             thumbnail = thumbnail or current_data.get("thumbnail")
             extractor = current_data.get("extractor", extractor)
 
-    emoji = get_platform_emoji(extractor)
-    vol = f" {get_volume_emoji(state.volume)}" if state.volume != 1.0 else ""
-
-    embed = discord.Embed(
-        title=f"{emoji} Now Playing",
-        description=f"**{rtl_format(title)}**{vol}",
-        color=0x5865F2,
-        url=url
-    )
-
-    if thumbnail:
-        embed.set_thumbnail(url=thumbnail)
-
-    if url:
-        embed.add_field(name="🔗 Link", value=f"[Click here]({url})", inline=True)
-
-    if duration:
-        minutes, seconds = divmod(duration, 60)
-        embed.add_field(name="⏱️ Duration", value=f"{int(minutes)}:{int(seconds):02d}", inline=True)
-
-    queue_len = len(state.queue)
-    if queue_len > 0:
-        up_next_title = state.queue[0]["title"][:50]
-        embed.add_field(
-            name="📜 Queue",
-            value=f"{queue_len} song{'s' if queue_len != 1 else ''} queued\n🎵 **Up next:** {up_next_title}",
-            inline=False
-        )
-    else:
-        embed.add_field(
-            name="📜 Queue",
-            value="0 songs queued",
-            inline=False
-        )
-
-    if state.loop_mode:
-        embed.add_field(name="🔁 Loop", value=state.get_loop_status(), inline=True)
-
-    embed.add_field(name="🔊 Volume", value=f"{state.get_volume_percent()}%", inline=True)
-
-    # Footer with context
-    footer_parts = []
-    if queue_len > 0:
-        footer_parts.append(f"{queue_len} in queue")
-    if state.loop_mode:
-        footer_parts.append(f"🔁 {state.get_loop_status()}")
-    footer_parts.append(f"🔊 {state.get_volume_percent()}%")
-    embed.set_footer(text=" • ".join(footer_parts))
-
-    embed.timestamp = discord.utils.utcnow()
-    return embed
+    return _player_embed(state, vc, title, extractor, duration, thumbnail, url)
 
 
 async def send_fresh_music_message(ctx, guild_id, embed, cleanup_stale=False):
@@ -2849,22 +2826,13 @@ async def _safe_send(channel_id, content=None, embed=None):
         logger.debug(f"Could not send to channel {channel_id}: {e}")
         return None
 
-async def _play_next_from_callback(guild_id, channel_id, retry_song=None):
+async def _play_next_from_callback(guild_id, channel_id, song, error, no_audio):
     """Called from after_play's run_coroutine_threadsafe.
     Rebuilds a minimal ctx-like object from guild_id/channel_id so play_next
     doesn't depend on a stale ctx from the original command."""
     guild = bot.get_guild(guild_id)
     if not guild:
         return
-    if retry_song is not None:
-        state = get_state(guild_id)
-        if not state.was_stopped:
-            # The stream link died before any audio (rotated/expired):
-            # drop the stale link and play the same song again, once.
-            logger.info(f"🔄 Stream link failed, re-fetching: {retry_song.get('title', '')[:50]}")
-            await forget_stream_info(retry_song.get("url", ""))
-            if not state.should_loop():
-                state.queue.appendleft({**retry_song, "_stream_retry": True})
     channel = bot.get_channel(channel_id) if channel_id else None
     if not channel:
         # Try the first text channel the bot can send to
@@ -2882,10 +2850,33 @@ async def _play_next_from_callback(guild_id, channel_id, retry_song=None):
     fake_ctx.channel = channel
     fake_ctx.bot = bot
     fake_ctx.send = channel.send
-    await play_next(fake_ctx)
+    async with get_play_next_lock(guild_id):
+        state = get_state(guild_id)
+        # Each playback owns a distinct dict, even on a one-track wrap.
+        if state.current is not song or state.was_stopped:
+            return
+        if song.get("_skipped"):
+            state.current = None
+        elif no_audio and not song.get("_stream_retry"):
+            await forget_stream_info(song["url"])
+            if state.current is not song:
+                return
+            state.queue.appendleft({**song, "_stream_retry": True})
+            state.current = None
+        elif error or no_audio:
+            state.current = None
+            state.skipped_count += 1
+            if state.loop_mode:
+                state.disable_loop()
+        else:
+            song.pop("_stream_retry", None)
+        await _advance_queue(fake_ctx)
 
 async def play_next(ctx):
     async with get_play_next_lock(ctx.guild.id):
+        state = get_state(ctx.guild.id)
+        if state.current is not None or state.was_stopped:
+            return
         await _advance_queue(ctx)
 
 async def _advance_queue(ctx):
@@ -2900,26 +2891,33 @@ async def _advance_queue(ctx):
         # Delete "Queue finished!" message if it exists
         await cleanup_queue_finished_message(guild_id)
 
+        if state.was_stopped:
+            return
         if not vc or not vc.is_connected():
+            state.current = None
             state.is_playing = False
             return
 
+        # Keep this pass from the first track, even if repeat is turned on midway.
+        if state.current and not state.should_loop():
+            state._played.append(state.current.copy())
         if state.should_loop() and state.current:
             next_song = state.current.copy()
             loop_finished = state.decrement_loop()
 
             if loop_finished:
+                previous = state.current
                 await _safe_send(channel_id, f"🔁 Loop complete for **{next_song['title']}**")
+                if state.current is not previous:
+                    return
                 state.loop_announced = False
         else:
             next_song = state.next_song()
             state.loop_announced = False
 
         if not next_song:
+            state.current = None
             state.is_playing = False
-            if state.was_stopped:
-                state.was_stopped = False
-                return
             msg = "✅ **Queue finished!** 🎵"
             if state.skipped_count > 0:
                 msg += f"\n📊 {state.skipped_count} unavailable track{'s' if state.skipped_count != 1 else ''} skipped"
@@ -2953,23 +2951,22 @@ async def _advance_queue(ctx):
             # Capture guild_id/channel_id for the callback — NOT ctx.
             # ctx can go stale (deleted channel, user left, etc.) by the
             # time this fires from discord.py's voice worker thread.
-            def after_play(error):
+            if state.current is not next_song:
+                player.cleanup()
+                return
+
+            def after_play(error, player=player, song=next_song):
                 if error:
                     logger.error(f"❌ Playback error: {error}")
-                retry_song = None
+                no_audio = False
                 try:
                     source = getattr(player, "original", None)
-                    if (
-                        not next_song.get("_stream_retry")
-                        and source is not None
-                        and hasattr(source, "failed_without_audio")
-                        and source.failed_without_audio()
-                    ):
-                        retry_song = next_song
-                except Exception:
-                    retry_song = None
+                    if hasattr(source, 'failed_without_audio'):
+                        no_audio = source.failed_without_audio() or getattr(source, 'frames_read', None) == 0
+                except Exception as exc:
+                    error = error or exc
                 asyncio.run_coroutine_threadsafe(
-                    _play_next_from_callback(guild_id, channel_id, retry_song=retry_song), bot.loop
+                    _play_next_from_callback(guild_id, channel_id, song, error, no_audio), bot.loop
                 )
 
             # ✅ Force/request 256 kbps (fallback-safe)
@@ -2979,68 +2976,8 @@ async def _advance_queue(ctx):
             # ✅ LOG: VC name + now playing + queue preview
             _log_now_playing(ctx, state, player)
 
-            emoji = get_platform_emoji(player.extractor)
-            vol = f" {get_volume_emoji(state.volume)}" if state.volume != 1.0 else ""
-            loop_info = ""
-
-            if state.loop_mode:
-                loop_status = state.get_loop_status()
-                loop_info = f" 🔁 {loop_status}"
-
-            # Create embed with song info (RTL support for Arabic)
-            title_display = rtl_format(player.title)
-            embed = discord.Embed(
-                title=f"{emoji} Now Playing",
-                description=f"**{title_display}**{vol}",
-                color=0x5865F2,
-                url=player.webpage_url  # Click title to open song
-            )
-
-            # Add thumbnail if available
-            if player.thumbnail:
-                embed.set_thumbnail(url=player.thumbnail)
-
-            # Add song link
-            embed.add_field(name="🔗 Link", value=f"[Click here]({player.webpage_url})", inline=True)
-
-            # Add duration if available
-            if player.duration:
-                minutes, seconds = divmod(player.duration, 60)
-                embed.add_field(name="⏱️ Duration", value=f"{int(minutes)}:{int(seconds):02d}", inline=True)
-
-            # Add queue info with up-next preview
-            queue_len = len(state.queue)
-            if queue_len > 0:
-                up_next_title = state.queue[0]["title"][:50]
-                embed.add_field(
-                    name="📜 Queue",
-                    value=f"{queue_len} song{'s' if queue_len != 1 else ''} queued\n🎵 **Up next:** {up_next_title}",
-                    inline=False
-                )
-            else:
-                embed.add_field(
-                    name="📜 Queue",
-                    value="0 songs queued",
-                    inline=False
-                )
-
-            # Add loop info if active
-            if state.loop_mode:
-                embed.add_field(name="🔁 Loop", value=state.get_loop_status(), inline=True)
-
-            # Add volume info
-            embed.add_field(name="🔊 Volume", value=f"{state.get_volume_percent()}%", inline=True)
-
-            # Footer with context
-            footer_parts = []
-            if queue_len > 0:
-                footer_parts.append(f"{queue_len} in queue")
-            if state.loop_mode:
-                footer_parts.append(f"🔁 {state.get_loop_status()}")
-            footer_parts.append(f"🔊 {state.get_volume_percent()}%")
-            embed.set_footer(text=" • ".join(footer_parts))
-
-            embed.timestamp = discord.utils.utcnow()
+            embed = _player_embed(state, vc, player.title, player.extractor,
+                                  player.duration, player.thumbnail, player.webpage_url)
             await send_fresh_music_message(ctx, guild_id, embed)
 
             state.skipped_count = 0
@@ -3051,7 +2988,8 @@ async def _advance_queue(ctx):
             if state.current is not next_song or vc.is_playing() or vc.is_paused():
                 return
             state.current = None
-            state.reset_loop()
+            if state.loop_mode:
+                state.disable_loop()
             state.skipped_count += 1
             await _safe_send(channel_id, f"⏭️ Skipped: {next_song['title'][:50]}")
 
@@ -3078,6 +3016,103 @@ async def warm_up_extractor():
         logger.info(f"🔥 Extractor warmed up in {time.time() - t0:.1f}s")
     except Exception as e:
         logger.debug(f"Extractor warm-up failed: {e}")
+
+_SETUP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'music_setup_channels.json')
+_SETUP_LINK = re.compile(
+    r'https?://(?:(?:(?:www|music|m)\.)?youtube\.com|youtu\.be|'
+    r'(?:(?:www|m|on)\.)?soundcloud\.com|open\.spotify\.com|spotify(?:\.app)?\.link)'
+    r'/[^\s<>]+', re.I | re.ASCII
+)
+
+
+def _load_setup_channels():
+    try:
+        with open(_SETUP_FILE, encoding='utf-8') as stream:
+            data = json.load(stream)
+        if not isinstance(data, dict) or not all(
+            key.isdecimal() and type(value) is int and value > 0 for key, value in data.items()
+        ):
+            raise ValueError
+        return data
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        logging.error('Cannot load music setup channels; setup disabled to protect existing data')
+        return None
+
+
+_setup_channels = _load_setup_channels()
+_setup_locks = {}
+
+
+def _save_setup_channel(guild_id, channel_id):
+    updated = {**_setup_channels, str(guild_id): channel_id}
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(_SETUP_FILE)) as folder:
+        path = os.path.join(folder, 'channels.json')
+        with open(path, 'w', encoding='utf-8') as stream:
+            json.dump(updated, stream)
+        os.replace(path, _SETUP_FILE)
+    _setup_channels.update(updated)
+
+
+@bot.hybrid_command(name='setup', with_app_command=USE_SLASH_COMMANDS)
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+async def setup_channel(ctx):
+    """Create the Music Bot Channel for automatic link requests."""
+    if not ctx.guild or not ctx.author.guild_permissions.manage_guild:
+        return await ctx.send('❌ Setup requires Manage Server permission.', ephemeral=True)
+    if _setup_channels is None:
+        return await ctx.send('❌ Cannot read the saved music channels.', ephemeral=True)
+    if ctx.interaction:
+        await ctx.defer(ephemeral=True)
+    guild = ctx.guild
+    instructions = 'Join voice and paste a YouTube, SoundCloud or Spotify link here to play or queue it.'
+    try:
+        async with _setup_locks.setdefault(guild.id, asyncio.Lock()):
+            channel_id = _setup_channels.get(str(guild.id))
+            channel = guild.get_channel(channel_id) if channel_id else None
+            if channel is None:
+                channel = await guild.create_text_channel('Music Bot Channel', topic=instructions)
+                _save_setup_channel(guild.id, channel.id)
+                await channel.send(embed=discord.Embed(title='🎵 Music Bot Channel',
+                                                       description=instructions, color=0x5865F2))
+            permissions = channel.permissions_for(guild.me)
+            if not (permissions.view_channel and permissions.send_messages and permissions.embed_links):
+                return await ctx.send(f'❌ I need View Channel, Send Messages and Embed Links in {channel.mention}.', ephemeral=True)
+    except discord.Forbidden:
+        return await ctx.send('❌ I need Manage Channels to create the room and permission to send embeds there.', ephemeral=True)
+    except discord.HTTPException:
+        return await ctx.send('❌ Discord could not finish setup. Please try again.', ephemeral=True)
+    except OSError:
+        return await ctx.send('❌ Could not save the music request channel.', ephemeral=True)
+    await ctx.send(f'🎵 Music requests are ready in {channel.mention}.', ephemeral=True)
+
+
+@bot.listen('on_message')
+async def setup_link_listener(message):
+    guild = message.guild
+    if (not guild or message.author.bot or message.webhook_id or not _setup_channels
+            or _setup_channels.get(str(guild.id)) != message.channel.id):
+        return
+    query = message.content.strip()
+    if query.startswith('<') and query.endswith('>'):
+        query = query[1:-1]
+    if not _SETUP_LINK.fullmatch(query):
+        return
+    ctx = await bot.get_context(message)
+    if ctx.prefix is not None:
+        return
+    voice = getattr(message.author, 'voice', None)
+    if guild.voice_client and voice and voice.channel != guild.voice_client.channel:
+        return await ctx.send('❌ Join my voice channel to request music here.')
+    # Keep the original message and run play checks, cooldowns and error handlers.
+    ctx.command = play
+    ctx.invoked_with = play.name
+    ctx.prefix = ''
+    ctx.view = StringView(query)
+    await bot.invoke(ctx)
+
 
 @bot.event
 async def on_ready():
@@ -3816,7 +3851,7 @@ async def resume(ctx):
 @bot.command(name="skip", aliases=["next", "s"] + CMD_SKIP_ALIASES)
 async def skip(ctx, amount: int = 1):
     vc = ctx.guild.voice_client
-    if not vc or not vc.is_playing():
+    if not vc or not (vc.is_playing() or vc.is_paused()):
         return await ctx.send("❌ Nothing playing")
 
     state = get_state(ctx.guild.id)
@@ -3824,18 +3859,9 @@ async def skip(ctx, amount: int = 1):
     # Capture current song title before skipping
     current_title = state.current["title"] if state.current else None
 
-    if state.loop_mode:
-        state.disable_loop()
-        await ctx.send("🔁 Loop disabled")
-
-    if amount > 1:
-        skip_count = min(amount - 1, len(state.queue))
-        for _ in range(skip_count):
-            state.queue.popleft()
-
-    # Peek at what's coming next
-    up_next = state.queue[0] if state.queue else None
-
+    if amount < 1:
+        return await ctx.send("❌ Count must be at least 1")
+    up_next = state.prepare_skip(amount)
     vc.stop()
     _log_action(f"SKIPPED {amount} {'SONG' if amount == 1 else 'SONGS'}", "⏭️")
 
@@ -3854,8 +3880,6 @@ async def skip(ctx, amount: int = 1):
 @bot.command(name="stop", aliases=["st"] + CMD_STOP_ALIASES)
 async def stop(ctx):
     vc = ctx.guild.voice_client
-    if not vc:
-        return await ctx.send("❌ Not in voice")
 
     state = get_state(ctx.guild.id)
     queue_count = len(state.queue)
@@ -3863,7 +3887,7 @@ async def stop(ctx):
     state.was_stopped = True
     state.clear()
 
-    if vc.is_playing():
+    if vc and (vc.is_playing() or vc.is_paused()):
         vc.stop()
 
     _log_action("STOPPED & CLEARED QUEUE", "⏹️")
@@ -3915,17 +3939,16 @@ async def queue_list(ctx):
 async def clear_queue(ctx):
     state = get_state(ctx.guild.id)
 
-    if not state.queue and not state.loop_mode:
+    if not state.queue and not (state.loop_mode or state.playlist_loop or state.is_fetching_playlist):
         return await ctx.send("❌ Queue already empty")
 
     cancel_background_tasks(ctx.guild.id)
     count = len(state.queue)
     state.queue.clear()
+    state._played.clear()
 
-    loop_stopped = False
-    if state.loop_mode:
-        state.disable_loop()
-        loop_stopped = True
+    loop_stopped = state.loop_mode or state.playlist_loop
+    state.disable_loop()
 
     parts = []
     if count > 0:
@@ -3976,6 +3999,17 @@ async def reset_player_command(ctx):
 
 if USE_LOOP_FEATURE:
 
+    @bot.hybrid_command(name="loopplaylist", aliases=["playlistloop"], with_app_command=USE_SLASH_COMMANDS)
+    @app_commands.guild_only()
+    async def loop_playlist(ctx):
+        """Repeat the whole playlist from the beginning."""
+        state = get_state(ctx.guild.id)
+        if not (state.current or state.queue or state.playlist_loop):
+            return await ctx.send("❌ No tracks to loop")
+        enabled = state.toggle_playlist_loop()
+        await ctx.send("🔁 Playlist loop enabled" if enabled else "🔁 Playlist loop disabled")
+        await refresh_player_panel(ctx, ctx.guild.id)
+
     @bot.command(name="loop", aliases=CMD_LOOP_ALIASES)
     async def loop_command(ctx, count: int = None):
         vc = ctx.guild.voice_client
@@ -4017,7 +4051,7 @@ if USE_LOOP_FEATURE:
     async def stoploop(ctx):
         state = get_state(ctx.guild.id)
 
-        if not state.loop_mode:
+        if not (state.loop_mode or state.playlist_loop):
             return await ctx.send("❌ Not looping")
 
         state.disable_loop()
@@ -4041,6 +4075,7 @@ async def help_command(ctx):
     embed.add_field(
         name="🎧 Playback",
         value=(
+            f"`{PREFIX}setup` — Create a link request room (Manage Server)\n"
             f"`{PREFIX}play <query>` — Play music\n"
             f"`{PREFIX}pause` — Pause\n"
             f"`{PREFIX}resume` — Resume\n"
@@ -4075,6 +4110,7 @@ async def help_command(ctx):
             name="🔁 Loop",
             value=(
                 f"`{PREFIX}loop [n]` — Loop current track\n"
+                f"`{PREFIX}loopplaylist` — Repeat the entire playlist\n"
                 f"`{PREFIX}stoploop` — Stop looping"
             ),
             inline=False,

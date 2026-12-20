@@ -17,6 +17,7 @@ bin/
 ffmpeg/
 
 # Runtime state written by the launcher/bot
+music_setup_channels.json
 .bot_heartbeat
 .launcher_bot.pid
 .restart_pending
