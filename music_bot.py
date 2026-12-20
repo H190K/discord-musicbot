@@ -556,28 +556,49 @@ def _needs_manifest_retry(url, info):
         return False
     return bool(entry.get("is_live") or entry.get("live_status") in ("is_live", "is_upcoming")) or not has_usable_media_url(entry)
 
+class ExtractionTimeout(RuntimeError):
+    """asyncio.TimeoutError has an empty str(); this keeps timeouts readable in logs."""
+
 async def extract_info_raw(url, timeout=60.0, extra_options=None, use_cookie_sources=False):
     opts = build_raw_ytdl_options(extra_options, use_cookie_sources=use_cookie_sources)
     loop = asyncio.get_event_loop()
-    return await asyncio.wait_for(
-        loop.run_in_executor(None, lambda: _get_thread_ydl(opts).extract_info(url, download=False, process=False)),
-        timeout=timeout,
-    )
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(None, lambda: _get_thread_ydl(opts).extract_info(url, download=False, process=False)),
+            timeout=timeout,
+        )
+    except asyncio.TimeoutError:
+        raise ExtractionTimeout(
+            f"yt-dlp extraction timed out after {timeout}s "
+            "(raw metadata)"
+        )
 
 async def extract_info_processed(url, timeout=60.0, extra_options=None, use_cookie_sources=False):
     opts = build_ytdl_options(extra_options, use_cookie_sources=use_cookie_sources)
     loop = asyncio.get_event_loop()
-    info = await asyncio.wait_for(
-        loop.run_in_executor(None, lambda: _get_thread_ydl(opts).extract_info(url, download=False)),
-        timeout=timeout,
-    )
+    try:
+        info = await asyncio.wait_for(
+            loop.run_in_executor(None, lambda: _get_thread_ydl(opts).extract_info(url, download=False)),
+            timeout=timeout,
+        )
+    except asyncio.TimeoutError:
+        raise ExtractionTimeout(
+            f"yt-dlp extraction timed out after {timeout}s "
+            "(processed metadata)"
+        )
     flat = (extra_options or {}).get("extract_flat")
     if not flat and _needs_manifest_retry(url, info):
         full_opts = build_ytdl_options(extra_options, use_cookie_sources=use_cookie_sources, skip_youtube_manifests=False)
-        info = await asyncio.wait_for(
-            loop.run_in_executor(None, lambda: _get_thread_ydl(full_opts).extract_info(url, download=False)),
-            timeout=timeout,
-        )
+        try:
+            info = await asyncio.wait_for(
+                loop.run_in_executor(None, lambda: _get_thread_ydl(full_opts).extract_info(url, download=False)),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            raise ExtractionTimeout(
+                f"yt-dlp manifest retry timed out after {timeout}s "
+                "(full manifests)"
+            )
     return info
 
 async def extract_info_with_cookie_fallback(url, timeout=60.0, extra_options=None):
@@ -774,11 +795,12 @@ async def forget_stream_info(url):
         _cache.pop(get_cache_key(url, "audio"), None)
 
 async def _extract_stream_info(url):
-    data = await extract_info_with_cookie_fallback(
-        url,
-        timeout=60.0,
-        extra_options={"extract_flat": False, "ignoreerrors": True},
-    )
+    stream_opts = {"extract_flat": False, "ignoreerrors": True}
+    try:
+        data = await extract_info_with_cookie_fallback(url, timeout=60.0, extra_options=stream_opts)
+    except ExtractionTimeout as e:
+        logger.info(f"⏳ {e} — retrying once")
+        data = await extract_info_with_cookie_fallback(url, timeout=60.0, extra_options=stream_opts)
     if not data:
         raise ValueError("Could not extract audio")
     entry = get_primary_entry(data)
@@ -2856,15 +2878,17 @@ async def _play_next_from_callback(guild_id, channel_id, retry_song=None):
     fake_ctx.send = channel.send
     await play_next(fake_ctx)
 
-async def play_next(ctx, retry=0, max_retries=3):
+async def play_next(ctx):
+    async with get_play_next_lock(ctx.guild.id):
+        await _advance_queue(ctx)
+
+async def _advance_queue(ctx):
     guild_id = ctx.guild.id
     channel_id = ctx.channel.id if getattr(ctx, "channel", None) else None
     state = get_state(guild_id)
 
-    # Use a per-guild lock so only one play_next runs at a time.
-    # This prevents the after_play callback and retry path from racing.
-    lock = get_play_next_lock(guild_id)
-    async with lock:
+    # Skip failed tracks without recursively acquiring the guild lock.
+    while True:
         vc = get_guild_voice_client(guild_id)
 
         # Delete "Queue finished!" message if it exists
@@ -2907,6 +2931,9 @@ async def play_next(ctx, retry=0, max_retries=3):
             player = await YTDLSource.from_url(
                 next_song["url"], loop=bot.loop, stream=True, volume=state.volume
             )
+            if state.current is not next_song:
+                player.cleanup()
+                return
 
             # Cache the extracted data so build_now_playing_embed can use it
             # without doing another blocking extraction (slim, so it can live
@@ -3011,18 +3038,16 @@ async def play_next(ctx, retry=0, max_retries=3):
             await send_fresh_music_message(ctx, guild_id, embed)
 
             state.skipped_count = 0
+            return
 
         except Exception as e:
             logger.error(f"❌ Failed to play: {next_song['title'][:30]} - {e}")
+            if state.current is not next_song or vc.is_playing() or vc.is_paused():
+                return
+            state.current = None
+            state.reset_loop()
             state.skipped_count += 1
-            if retry < max_retries and state.queue:
-                state.is_playing = False
-                await _safe_send(channel_id, f"⏭️ Skipped: {next_song['title'][:50]}")
-                await play_next(ctx, retry + 1, max_retries)
-            else:
-                await _safe_send(channel_id, f"⏭️ Skipped: {next_song['title'][:50]}")
-                state.is_playing = False
-                await play_next(ctx)
+            await _safe_send(channel_id, f"⏭️ Skipped: {next_song['title'][:50]}")
 
 # ═══════════════════════════════════════════════════════════════════
 #                          EVENTS
